@@ -1,0 +1,50 @@
+# ROCm 10.3.0 image for OpenRLHF (vLLM rollout + DeepSpeed ZeRO-3 training).
+# Build from the repository root: docker build -f dockerfile/Dockerfile.rocm.10.3.0 .
+# The base image ships torch, torchvision, torchaudio, triton, apex, flash-attn and transformer-engine.
+FROM rocm/primus:v26.10.1@sha256:458f05f538ce01be0ebcf1798f1a142fc7bf3a8bb0faec13bdb8ae5a9ba191cf
+
+SHELL ["/bin/bash", "-c"]
+WORKDIR /app
+
+ENV PIP_ROOT_USER_ACTION=ignore \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+# Keep pip from replacing the base image's torch stack (key pins): freeze its versions in a constraint file.
+RUN python -c "import importlib.metadata as m; \
+pre = ('torch', 'amd-torch', 'amd-aiter', 'triton', 'rocm-sdk', 'transformer_engine', 'transformer-engine', 'flash_attn', 'flash-attn', 'apex'); \
+names = sorted({d.metadata['Name'] for d in m.distributions() if (d.metadata['Name'] or '').lower().startswith(pre)}); \
+open('/tmp/constraints.txt', 'w').write(''.join(f'{n}=={m.version(n)}\n' for n in names))" \
+ && cat /tmp/constraints.txt
+ENV PIP_CONSTRAINT=/tmp/constraints.txt
+
+# vLLM: the CUDA Dockerfile installs vllm==0.34.0 and PyPI wheels are CUDA-only, so build the v0.34.0 tag
+# for ROCm (it already contains the two ROCm fixes, PRs 44972 and 46009).
+RUN git clone --branch v0.34.0 https://github.com/vllm-project/vllm /opt/vllm \
+ && cd /opt/vllm \
+ && pip install --upgrade numba scipy "huggingface-hub[cli]" setuptools_scm \
+ && pip install -r requirements/rocm.txt \
+ && PYTORCH_ROCM_ARCH=gfx942 MAX_JOBS=32 python3 setup.py install
+
+# vLLM picks its ROCm platform only when `import amdsmi` works. The bindings ship inside the ROCm SDK wheel
+# but are off sys.path, so link them into site-packages (without it vLLM dies with "Device string must not be empty").
+RUN SP="$(python -c 'import site; print(site.getsitepackages()[0])')" \
+ && ln -sfn "$(ls -d "$SP"/_rocm_sdk_core/share/amd_smi/amdsmi | head -1)" "$SP/amdsmi"
+
+# OpenRLHF itself: the checkout this image is built from (carries the branch's changes).
+COPY . /app
+RUN pip install "deepspeed==0.20.1" "ray[default]==2.59.0" "transformers[kernels]==5.22.2" \
+ && pip install -r requirements.txt \
+ && pip install --no-deps -e .
+
+# Environment of the validated cases.
+ENV PYTORCH_ALLOC_CONF=expandable_segments:True \
+    VLLM_ALLOW_INSECURE_SERIALIZATION=1 \
+    RAY_DEDUP_LOGS=0 \
+    NCCL_DEBUG=WARN \
+    LD_LIBRARY_PATH=/opt/openmpi/lib
+# LD_LIBRARY_PATH above drops the base image's _rocm_sdk_devel/lib entries: with them, libtorch loads a second
+# libamdhip64 and triton refuses to start ("refusing to mix ROCm installations").
+# Not ENV, set at launch time: VLLM_CACHE_ROOT, TRITON_CACHE_DIR and HF_HOME (cache directories on the host),
+# RLPILOT_REPO_DIR / RLPILOT_MODEL_DIR / RLPILOT_CKPT_DIR (host paths), and PYTHONPATH (points at the test harness).
+# RLPILOT_PROBE, RLPILOT_LAYER_SUBSET and RLPILOT_SUPPRESS_FINAL_SAVE only drive RLPilot's smoke probes.
