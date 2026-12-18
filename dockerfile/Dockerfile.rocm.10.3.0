@@ -1,0 +1,59 @@
+# OpenRLHF on AMD ROCm. Build from the repository root:
+#   docker build -f dockerfile/Dockerfile.rocm.10.3.0 -t openrlhf:rocm10.3.0 .
+# The image carries whatever this checkout holds; the framework is not cloned or pinned here.
+FROM rocm/primus:v26.11@sha256:28014c0cd15f5a481a8332fd842c2100ca4c87de69d207e743b4d31017c6dc1f
+
+SHELL ["/bin/bash", "-c"]
+
+# vLLM 0.29.0 is the version the CUDA Dockerfile (dockerfile/Dockerfile) pins. PyPI wheels are CUDA-only,
+# so it is built from source below. gfx942 is the MI300-series target; set another arch for other GPUs.
+ARG VLLM_REF=v0.29.0
+ARG PYTORCH_ROCM_ARCH=gfx942
+ARG MAX_JOBS=32
+
+ENV PYTORCH_ROCM_ARCH=${PYTORCH_ROCM_ARCH} \
+    PYTORCH_ALLOC_CONF=expandable_segments:True \
+    PYTHONUNBUFFERED=1 \
+    TOKENIZERS_PARALLELISM=false \
+    RAY_DEDUP_LOGS=0 \
+    OPENRLHF_SRC=/workspace/openrlhf \
+    PYTHONPATH=/workspace/openrlhf
+
+# Environment variables that cannot be ENV lines:
+#   unset HIP_VISIBLE_DEVICES ROCR_VISIBLE_DEVICES before launching (defensive; the base image does not bake them).
+#   HF_HOME / HF_DATASETS_CACHE: point them at a host-mounted cache when running.
+#   HF_HUB_OFFLINE=1: set it when the models and datasets are mounted locally.
+
+# Keep pip from replacing the base image's ROCm builds of torch and its siblings.
+RUN python -c "import importlib.metadata as m; \
+pre = ('torch', 'amd-torch', 'amd-aiter', 'triton', 'rocm-sdk', 'transformer_engine', 'transformer-engine', 'flash_attn', 'flash-attn', 'apex'); \
+names = sorted({d.metadata['Name'] for d in m.distributions() if (d.metadata['Name'] or '').lower().startswith(pre)}); \
+open('/tmp/constraints.txt', 'w').write(''.join(f'{n}=={m.version(n)}\n' for n in names))" \
+ && cat /tmp/constraints.txt
+ENV PIP_CONSTRAINT=/tmp/constraints.txt
+
+# amdsmi must be importable before vLLM starts, with a single libamd_smi copy per process.
+RUN if python -c 'import amdsmi' >/dev/null 2>&1; then \
+        echo "amdsmi already importable"; \
+    else \
+        SP="$(python -c 'import site; print(site.getsitepackages()[0])')" \
+        && SRC="$(ls -d "$SP"/_rocm_sdk_*/share/amd_smi/amdsmi | head -1)" \
+        && ln -sfn "$SRC" "$SP/amdsmi"; \
+    fi
+
+# vLLM from the release tag, full history kept.
+RUN git clone --branch "${VLLM_REF}" https://github.com/vllm-project/vllm /opt/vllm \
+ && cd /opt/vllm \
+ && pip install --upgrade numba scipy setuptools_scm \
+ && pip install -r requirements/rocm.txt \
+ && MAX_JOBS=${MAX_JOBS} pip install --no-build-isolation . \
+ && rm -rf /root/.cache/pip
+
+# OpenRLHF from this checkout. requirements.txt pins flash-attn==2.8.3; the base image already ships a
+# ROCm build of flash-attn, so that line is dropped and the image's copy is kept.
+WORKDIR /workspace/openrlhf
+COPY . /workspace/openrlhf
+RUN grep -v -i '^flash-attn' requirements.txt > /tmp/requirements.rocm.txt \
+ && pip install -r /tmp/requirements.rocm.txt \
+ && pip install --no-deps -e . \
+ && rm -rf /root/.cache/pip
