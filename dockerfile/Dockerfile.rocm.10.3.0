@@ -1,0 +1,61 @@
+# ROCm (MI308X / gfx942) image for OpenRLHF, built from this checkout:
+#   docker build -f dockerfile/Dockerfile.rocm.10.3.0 .
+FROM rocm/primus:v26.11@sha256:28014c0cd15f5a481a8332fd842c2100ca4c87de69d207e743b4d31017c6dc1f
+
+SHELL ["/bin/bash", "-c"]
+WORKDIR /workspace
+
+ENV PIP_ROOT_USER_ACTION=ignore \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive \
+    PYTORCH_ROCM_ARCH=gfx942 \
+    PYTORCH_ALLOC_CONF=expandable_segments:True \
+    TOKENIZERS_PARALLELISM=true \
+    PYTHONUNBUFFERED=1 \
+    NCCL_DEBUG=WARN \
+    RAY_DEDUP_LOGS=0 \
+    LD_LIBRARY_PATH=/opt/openmpi/lib
+
+# Environment variables set by the validated cases' env.sh that cannot be ENV lines:
+#   HF_HUB_OFFLINE=1, HF_DATASETS_OFFLINE=1, HF_HOME, HF_DATASETS_CACHE, TRITON_CACHE_DIR: host/case paths
+#       and offline mode for the test harness; set them at container launch if needed.
+#   RAY_EXPERIMENTAL_NOSET_HIP_VISIBLE_DEVICES: unset at launch (an unset cannot be an ENV line).
+#   HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES: the base image does not bake them; leave them unset.
+#   PYTHONPATH (probe + code dir), RLPILOT_NUM_LAYERS, RLPILOT_NO_FINAL_SAVE: RLPilot test harness only.
+# LD_LIBRARY_PATH above keeps only the core ROCm runtime on the loader path: two copies of
+# libamdhip64.so.7 (_rocm_sdk_core, _rocm_sdk_devel) make triton raise "different HIP runtime already loaded".
+
+RUN apt-get update && apt-get install -y --no-install-recommends git curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+# Hold the ROCm torch stack at the base image's versions while everything else installs.
+RUN python -c "import importlib.metadata as m; \
+pre = ('torch', 'amd-torch', 'amd-aiter', 'triton', 'rocm', 'amd-torchvision', 'apex', 'flash_attn', 'flash-attn', 'transformer_engine', 'torchvision', 'torchaudio', 'fbgemm'); \
+names = sorted({d.metadata['Name'] for d in m.distributions() if (d.metadata['Name'] or '').lower().startswith(pre)}); \
+open('/tmp/constraints.txt', 'w').write(''.join(f'{n}=={m.version(n)}\n' for n in names))" \
+ && cat /tmp/constraints.txt
+ENV PIP_CONSTRAINT=/tmp/constraints.txt
+
+# vLLM: the version OpenRLHF declares (setup.py extras "vllm": vllm==0.34.0), built from source for ROCm.
+RUN pip install --upgrade numba scipy setuptools_scm && \
+    git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm.git /tmp/vllm && \
+    cd /tmp/vllm && \
+    pip install -r requirements/rocm.txt && \
+    MAX_JOBS=48 python3 setup.py install && \
+    cd / && rm -rf /tmp/vllm
+
+# amdsmi must be importable or vLLM's platform detection returns an unspecified platform (empty device string).
+# Link the SDK's own bindings; the single libamd_smi copy is kept by the LD_LIBRARY_PATH ENV above.
+RUN SP="$(python -c 'import site; print(site.getsitepackages()[0])')" && \
+    SRC="$(ls -d "$SP"/_rocm_sdk_*/share/amd_smi/amdsmi | head -1)" && \
+    ln -sfn "$SRC" "$SP/amdsmi" && \
+    python -c 'import amdsmi; print("amdsmi linked:", amdsmi.__file__)'
+
+# OpenRLHF from this checkout (torch, bitsandbytes and pynvml come from the base image / are not needed on ROCm).
+COPY . /workspace/OpenRLHF
+RUN grep -v -E '^(torch|bitsandbytes|pynvml)\b' /workspace/OpenRLHF/requirements.txt > /tmp/req_rocm.txt && \
+    pip install -r /tmp/req_rocm.txt && \
+    pip install bitsandbytes && \
+    pip install -e /workspace/OpenRLHF --no-deps
+
+WORKDIR /workspace/OpenRLHF
